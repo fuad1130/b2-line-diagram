@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Flying wing</title>
+<!-- Linejig figure. Object: a tailless flying wing in flight over a floor grid, turning slowly.
+     Hero (a family of two): the split flaps at each wingtip, because they are how a wing with no tail fin steers.
+     Intro: stack (wing, blended centre, engine humps, crew ridge, windows, flaps last from aft).
+     Live: one turn in about 70 s. Hover a wingtip: the turn slows and its flaps crack open. Click: they split wide
+     and the wing yaws toward that side.
+     Host control (a scroll story): {type:'state', value:{on, yaw, explode, focus, open}}.
+       on: the host drives it (the free turn stops); yaw: radians added to the heading; explode 0..1: the parts lift
+       apart in assembly order with dashed guides; focus: 'wing' | 'centre' | 'engines' | 'ridge' | 'flaps' | null
+       lights that part and dims the rest; open 0..1: the near flaps split. -->
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js",
+               "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/" } }
+</script>
+<link rel="stylesheet" href="https://linejig.com/kernel/linejig.css">
+</head>
+<body>
+<main><div id="plate" role="img" aria-label="A flying wing turning slowly above a floor grid. Its parts can lift apart, and its split flaps open at a wingtip."></div></main>
+<script type="module">
+import { createFigure } from 'https://linejig.com/kernel/linejig.js';
+
+const UP = [0, 0, 1];
+const ASSEMBLY = [
+  { name: 'wing',    parts: 'the one-piece wing, its footprint and its panel lines', mountsOn: null,     from: UP },
+  { name: 'centre',  parts: 'the blended centre section',                            mountsOn: 'wing',   from: UP },
+  { name: 'engines', parts: 'the two engine humps, their intakes and exhausts',      mountsOn: 'centre', from: UP },
+  { name: 'ridge',   parts: 'the crew ridge',                                        mountsOn: 'centre', from: UP },
+  { name: 'glass',   parts: 'the cockpit windows',                                   mountsOn: 'ridge',  from: [0, 1, 0] },
+  { name: 'flaps',   parts: 'the split flaps at both wingtips (the hero)',           mountsOn: 'wing',   from: [0, -1, 0], hero: true },
+];
+
+const ZL = 14, T = 1.8, TH = T / 2;
+const MAXF = 60 * Math.PI / 180, MAXY = 13 * Math.PI / 180, HOLD = 1800, SPIN = 2 * Math.PI / 70;
+const LIFT = { wing: 0, centre: 12, engines: 26, ridge: 40, flaps: 6 };      // exploded heights
+
+const T2 = [95, -40], P1 = [84.9, -33.43], P1h = [89.25, -26.72], Q0 = [95, -30.45];
+const RIGHT = [[0, 40], [95, -21.65], Q0, P1h, P1, [61.25, -18.1], [27.5, -40], [13.75, -31.07], [0, -40]];
+const FULL  = [[0, 40], [95, -21.65], T2, [61.25, -18.1], [27.5, -40], [13.75, -31.07], [0, -40]];
+const mirror = (half) => half.concat(half.slice(1, -1).reverse().map(([u, v]) => [-u, v]));
+const WING = mirror(RIGHT), PLAN = mirror(FULL);
+const HA = [-0.839, 0.544], HM = [-0.544, -0.839];
+const CENTRE_B = [[0, 39], [31, 19], [29, -28], [14, -31], [0, -37], [-14, -31], [-29, -28], [-31, 19]];
+const CENTRE_T = [[0, 29], [18, 17.5], [17, -19], [0, -27], [-17, -19], [-18, 17.5]];
+const RIDGE_B  = [[0, 37.5], [8.5, 25], [9, -2], [5, -10], [-5, -10], [-9, -2], [-8.5, 25]];
+const RIDGE_T  = [[0, 31], [4.8, 23], [5, 3], [2.6, -3], [-2.6, -3], [-5, 3], [-4.8, 23]];
+
+let rot = 0, yaw = 0, spin = 0, speed = 1, turn = 0, OFF = [0, 0, 0], FOCUS = null;
+let host = { on: false, yaw: 0, explode: 0, focus: null, open: 0, scene: 'b2', zoom: 0, edges: 0 };
+const flap = { R: null, L: null }, openAt = { R: -Infinity, L: -Infinity };
+
+let ZM = 1, ZF = [0, 0, 0], ZK = 0;                                  // zoom: factor, focus (turned), and how far the focus slides to the centre
+const R = (x, y, z) => { x += OFF[0]; y += OFF[1]; z += OFF[2]; const c = Math.cos(yaw), s = Math.sin(yaw);
+  let X = x * c - y * s, Y = x * s + y * c, Z = z + ZL;
+  if (ZM !== 1) { X = (X - ZF[0]) * ZM + ZF[0] * (1 - ZK); Y = (Y - ZF[1]) * ZM + ZF[1] * (1 - ZK); Z = (Z - ZF[2]) * ZM + ZF[2] + (ZL + 14 - ZF[2]) * ZK; }
+  if (TILT) {                                                        // tip the scene toward the camera: a higher view than the kernel's 30 degrees
+    const ux = Math.SQRT1_2, uy = -Math.SQRT1_2, c = Math.cos(TILT), sn = Math.sin(TILT), px = X, py = Y, pz = Z - ZL - 14;
+    const d = ux * px + uy * py, cx = uy * pz, cy = -ux * pz, cz = ux * py - uy * px;
+    X = px * c + cx * sn + ux * d * (1 - c); Y = py * c + cy * sn + uy * d * (1 - c); Z = pz * c + cz * sn + ZL + 14;
+  }
+  return [X, Y, Z]; };
+let TILT = 0;
+const Pp = (K, x, y, z) => K.P(...R(x, y, z));
+const loop = (K, pts, z) => pts.map(([u, v]) => Pp(K, u, v, z));
+const depth = (u, v) => { const c = Math.cos(yaw), s = Math.sin(yaw); return (u * c - v * s) + (u * s + v * c); };
+const lerp2 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+const lerp3 = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+
+// tones: the focused part is lit, the rest step down; with no focus, everything keeps its own tone
+const DOWN = { hi: 'mid', edge: 'mid', mid: 'lo', lo: 'lo~', 'mid~': 'lo~', 'lo~': 'lo~' };
+const UPT  = { hi: 'hi', edge: 'hi', mid: 'edge', lo: 'mid', 'mid~': 'mid~', 'lo~': 'lo' };
+let PART = 'wing';
+const tn = (base) => !FOCUS ? base : (FOCUS === PART ? UPT[base] : DOWN[base]);
+
+function hull(pts) {
+  const p = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const x = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [], up = [];
+  for (const q of p) { while (lo.length > 1 && x(lo[lo.length - 2], lo[lo.length - 1], q) <= 0) lo.pop(); lo.push(q); }
+  for (let i = p.length - 1; i >= 0; i--) { const q = p[i]; while (up.length > 1 && x(up[up.length - 2], up[up.length - 1], q) <= 0) up.pop(); up.push(q); }
+  lo.pop(); up.pop(); return lo.concat(up);
+}
+function frustum(K, bot, z0, top, z1, sil = 'edge', crease = 'mid') {
+  const b = loop(K, bot, z0), t = loop(K, top, z1), h = hull(b.concat(t));
+  K.add(h, [{ pts: h, closed: true }], tn(sil));
+  K.add(null, [{ pts: t, closed: true }], tn(crease));
+}
+const pod = (cu, cv, a, bF, bA, n = 28) => Array.from({ length: n }, (_, k) => {
+  const t = 2 * Math.PI * k / n, s = Math.sin(t), c = Math.cos(t);
+  return [cu + a * c, cv + (s >= 0 ? bF : bA) * s];
+});
+function flapHalf(K, sd, phi, z0, z1, tone, crease) {
+  const m = (p) => [sd * p[0], p[1]];
+  const q0 = m(Q0), a = [sd * HA[0], HA[1]], hm = [sd * HM[0], HM[1]];
+  const corners = [T2, P1, P1h, Q0].map(m).map((p) => {
+    const d = [p[0] - q0[0], p[1] - q0[1]]; return [d[0] * a[0] + d[1] * a[1], d[0] * hm[0] + d[1] * hm[1]];
+  });
+  const at = ([s, r], z) => {
+    const rr = r * Math.cos(phi) - z * Math.sin(phi), zz = TH + r * Math.sin(phi) + z * Math.cos(phi);
+    return Pp(K, q0[0] + a[0] * s + hm[0] * rr, q0[1] + a[1] * s + hm[1] * rr, zz);
+  };
+  const outer = corners.map((c) => at(c, z1)), inner = corners.map((c) => at(c, z0));
+  const sil = hull(outer.concat(inner));
+  K.add(sil, [{ pts: sil, closed: true }], tn(tone));
+  K.add(null, [{ pts: (phi >= 0 ? outer : inner), closed: true }], tn(crease));
+}
+
+// ================= scenes the host can switch to: wing (dissected), engine (F118 cutaway), cockpit =================
+// Each scene draws in the same world (z up, floating ZL over the floor grid) through R(), so yaw and zoom apply to all.
+// ANCH collects named points for the host's labels; postAnchors() sends them as fractions of the frame.
+let ANCH = {}, lastAnch = '';
+const anchor = (K, id, x, y, z) => { ANCH[id] = Pp(K, x, y, z); };
+function postAnchors(K) {
+  if (parent === window) return;
+  const W = innerWidth, H = innerHeight, PW = Math.max(40, Math.floor(Math.min(W - 32, (H - 32) * 1.25, H)));
+  const out = {};
+  for (const [id, [px, py]] of Object.entries(ANCH)) out[id] = [+(0.5 + (px - K.VW / 2) * PW / K.VW / W).toFixed(4), +(0.5 + (py - K.VH / 2) * PW / K.VW / H).toFixed(4)];
+  const key = JSON.stringify(out);
+  if (key !== lastAnch) { lastAnch = key; parent.postMessage({ type: 'anchors', value: out }, location.origin); }
+}
+
+const P3 = (K, p) => Pp(K, p[0], p[1], p[2]);
+const line3 = (K, pts, tone, closed = false, opt) => K.add(null, [{ pts: pts.map((p) => P3(K, p)), closed }], tone, opt);
+const area = (p) => { let a = 0; for (let i = 0, j = p.length - 1; i < p.length; j = i++) a += (p[j][0] - p[i][0]) * (p[j][1] + p[i][1]); return a; };
+let REF = 1;   // the projected sign of an upward-facing face this frame
+const setRef = (K) => { REF = Math.sign(area([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]].map((p) => P3(K, p)))) || 1; };
+// a six-faced solid from 8 points: bottom 0-3 then top 4-7, both counter-clockwise seen from above.
+// Painted as its outline (filled, so it hides what is behind) and the edges of its visible faces.
+const HEX_F = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+function hexa(K, v, sil = 'edge', crease = 'mid', opt = {}) {
+  const p = v.map((q) => P3(K, q)), h = hull(p);
+  K.add(opt.open ? null : h, [{ pts: h, closed: true }], sil, opt.fillTone ? { fillTone: opt.fillTone } : undefined);
+  const segs = [];
+  for (const f of HEX_F) { const fp = f.map((i) => p[i]); if (Math.sign(area(fp)) === REF) segs.push({ pts: fp, closed: true }); }
+  K.add(null, segs, crease);
+}
+const box = (x0, x1, y0, y1, z0, z1) => [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]];
+
+// ---------- the wing, taken apart: lower skin, spars and ribs, upper skin, and the trailing-edge surfaces pulled aft ----------
+const LE = (u) => 40 - u * (61.65 / 95);                            // the leading edge at span u
+const TE_PTS = [[0, -40], [13.75, -31.07], [27.5, -40], [61.25, -18.1], [95, -40]];
+function TE(u) { for (let i = 1; i < TE_PTS.length; i++) { const [a, b] = [TE_PTS[i - 1], TE_PTS[i]]; if (u <= b[0]) return a[1] + (b[1] - a[1]) * (u - a[0]) / (b[0] - a[0]); } return -40; }
+// trailing-edge surfaces of one side: [from u, to u, name]; a strip 6 deep along that stretch of edge
+const SURF = [[4, 13.75, 'glas'], [14.5, 27, 'elevon3'], [28.5, 60, 'elevon2'], [62.5, 84, 'elevon1'], [85, 94.5, 'rudder']];
+function wingScene(K, st) {
+  const E = st.explode, G = st.edges;
+  const zS = 15 * E, zU = 32 * E, aft = 11 * E;
+  // ground footprint
+  K.layer('wing');
+  // lower skin
+  const lower = loop(K, PLAN, 0);
+  K.add(lower, [{ pts: lower, closed: true }], E > 0.05 ? 'mid' : 'mid~');
+  // structure: front and rear spars, ribs, the two weapon bays and the four engine bays
+  K.layer('centre');
+  const ribs = [];
+  for (const s of [1, -1]) {
+    const front = [], rear = [];
+    for (let u = 4; u <= 88; u += 6) {
+      const vf = LE(u) - 5, vr = Math.max(TE(u) + 7, vf - 60);
+      if (vf - vr < 3) continue;
+      front.push([s * u, vf, zS + T]); rear.push([s * u, vr, zS + T]);
+      ribs.push([[s * u, vf, zS + T], [s * u, vr, zS + T]]);
+    }
+    line3(K, front, E > 0.05 ? 'edge' : 'lo'); line3(K, rear, E > 0.05 ? 'edge' : 'lo');
+    if (E > 0.05) for (let i = 0; i < front.length; i += 2) line3(K, [front[i], [front[i][0], front[i][1], front[i][2] - 1.6]], 'lo');
+  }
+  for (const r of ribs) line3(K, r, E > 0.05 ? 'mid' : 'lo~');
+  if (E > 0.05) {
+    for (const s of [1, -1]) {
+      line3(K, [[s * 3, 16, zS + T], [s * 13, 16, zS + T], [s * 13, -12, zS + T], [s * 3, -12, zS + T]], 'mid', true, { dash: true });
+      for (const u of [16, 24]) line3(K, [[s * (u - 3), 18, zS + T], [s * (u + 3), 18, zS + T], [s * (u + 3), -16, zS + T], [s * (u - 3), -16, zS + T]], 'lo', true);
+    }
+    anchor(K, 'spar', 60, LE(60) - 5, zS + T);
+    anchor(K, 'bay', 8, 2, zS + T);
+  }
+  // upper skin, its panel lines, and the leading edge
+  K.layer('ridge');
+  const up = loop(K, PLAN, T + zU);
+  K.add(E > 0.05 ? null : up, [{ pts: up, closed: true }], 'edge');
+  for (const s of [1, -1]) line3(K, [[0, 33.5, T + zU], [s * 86, -22.3, T + zU]], 'lo');
+  anchor(K, 'skin', -40, LE(40) - 8, T + zU);
+  // the edges: every one of the twelve runs at one of two angles. Dashed guides carry each family across the wing.
+  if (G > 0.01) {
+    const d = [95, -61.65], n = Math.hypot(...d), dir = [d[0] / n, d[1] / n];
+    const guide = (p, sgn, len) => line3(K, [[p[0] - sgn * dir[0] * len, p[1] - dir[1] * len, T + zU], [p[0] + sgn * dir[0] * len, p[1] + dir[1] * len, T + zU]], 'edge', false, { dash: true });
+    for (const s of [1, -1]) {
+      const L = 80 * G;
+      guide([0, 40], s, L);                                       // the leading edge itself, carried on
+      guide([s * 95, -40], s, L * 0.7);                           // outer trailing edge: parallel to it
+      guide([s * 27.5, -40], s, L * 0.5);                         // inner trailing edge: parallel to it
+      guide([s * 27.5, -40], -s, L * 0.6);                        // the middle edge: parallel to the other wing's leading edge
+      for (const [a, b] of [[[0, 40], [95, -21.65]], [[95, -40], [61.25, -18.1]], [[27.5, -40], [13.75, -31.07]]])
+        line3(K, [[s * a[0], a[1], T + zU + 0.01], [s * b[0], b[1], T + zU + 0.01]], 'hi');
+    }
+    anchor(K, 'le', 50, LE(50), T + zU);
+    anchor(K, 'te', 78, (-40 - 18.1) / 2, T + zU);
+  }
+  // trailing-edge surfaces, pulled aft
+  K.layer('flaps');
+  for (const s of [1, -1]) for (const [u0, u1, name] of SURF) {
+    if (name === 'glas' && s < 0) continue;
+    const pts = [];
+    const uu0 = name === 'glas' ? -u1 : u0;
+    for (let k = 0; k <= 6; k++) { const u = uu0 + (u1 - uu0) * k / 6; pts.push([s * u, TE(Math.abs(u))]); }
+    const back = pts.map(([u, v]) => [u, v - aft, T / 2]), fwd = pts.slice().reverse().map(([u, v]) => [u, v + 6 - aft, T / 2]);
+    const poly = back.concat(fwd), pp = poly.map((p) => P3(K, p));
+    const tone = name === 'rudder' ? 'hi' : name === 'glas' ? 'edge' : 'edge';
+    K.add(E > 0.05 ? pp : null, [{ pts: pp, closed: true }], E > 0.05 ? tone : 'lo');
+    if (name === 'rudder' && E > 0.05) line3(K, back.map(([u, v, z]) => [u, v + 3, z]), 'mid');   // the split line
+    if (s > 0 && E > 0.05) { const m = pts[3]; anchor(K, name, m[0], m[1] - aft, T / 2); }
+  }
+}
+
+// ---------- the F118-GE-100: a two-spool turbofan, about 2.6 m long and 1.2 m across, drawn as a cutaway ----------
+// Axis along x, front at -64. Stations: 3-stage fan, 9-stage high-pressure compressor, annular combustor,
+// 1-stage high-pressure turbine, 2-stage low-pressure turbine, tail cone and nozzle.
+const EZ = 18;                                                       // axis height above the wing plane
+const ring = (x, r, a0 = 0, a1 = 2 * Math.PI, n = 44) => Array.from({ length: n + 1 }, (_, k) => { const a = a0 + (a1 - a0) * k / n; return [x, r * Math.cos(a), EZ + r * Math.sin(a)]; });
+const CUT0 = Math.PI * 0.5, CUT1 = Math.PI * 2;                     // the casing keeps three quarters: the quarter facing up and toward us is cut away
+function shell(K, stations, tone, ringTone, a0 = CUT0, a1 = CUT1) {
+  for (const [x, r] of stations) line3(K, ring(x, r, a0, a1), ringTone);
+  for (const a of [a0, a1, (a0 + a1) / 2 + 0.6]) line3(K, stations.map(([x, r]) => [x, r * Math.cos(a), EZ + r * Math.sin(a)]), tone);
+}
+function stage(K, x, rh, rt, n, rot, chord, tone, twist = 0.22) {
+  line3(K, ring(x, rt), tone === 'hi' ? 'mid' : 'lo');
+  line3(K, ring(x, rh, 0, 2 * Math.PI, 28), 'lo');
+  const segs = [];
+  for (let i = 0; i < n; i++) {
+    const a = rot + 2 * Math.PI * i / n, at = (r, dx, da) => P3(K, [x + dx, r * Math.cos(a + da), EZ + r * Math.sin(a + da)]);
+    segs.push({ pts: [at(rh, -chord / 2, 0), at(rt, -chord / 2, twist), at(rt, chord / 2, twist + 0.12), at(rh, chord / 2, 0.1)], closed: true });
+  }
+  K.add(null, segs, tone);
+}
+function cone(K, x0, r0, x1, r1, tone, n = 6) {
+  line3(K, ring(x0, r0), tone); if (r1 > 0.2) line3(K, ring(x1, r1), tone);
+  for (let k = 0; k < n; k++) { const a = 2 * Math.PI * k / n + 0.3; line3(K, [[x0, r0 * Math.cos(a), EZ + r0 * Math.sin(a)], [x1, r1 * Math.cos(a), EZ + r1 * Math.sin(a)]], 'lo'); }
+  const h = hull(ring(x0, r0).concat(ring(x1, r1)).map((p) => P3(K, p))); K.add(null, [{ pts: h, closed: true }], tone);
+}
+function engineScene(K, st) {
+  const lp = st.rot, hp = st.rot * 1.7;
+  K.layer('wing');
+  K.add(null, [{ pts: [[-64, -28], [64, -22], [64, 22], [-64, 28]].map(([x, y]) => K.P(...R(x, y, -ZL))), closed: true }], 'lo', { dash: true });
+  K.layer('engines');
+  // casing: inlet lip, fan case, core cowl, nozzle
+  const CASE = [[-64, 26], [-58, 28.2], [-40, 28.8], [-24, 28], [-4, 27], [16, 26], [34, 24], [50, 21.5], [64, 19.5]];
+  shell(K, CASE, 'edge', 'mid~');
+  line3(K, ring(-64, 26), 'edge'); line3(K, ring(64, 19.5), 'edge');
+  // the bypass duct's inner wall (the splitter), also cut away
+  shell(K, [[-34, 20], [-10, 19.4], [12, 18.6], [30, 16.5], [44, 13.5]], 'mid', 'lo~');
+  // spinner and the low-pressure spool: 3 fan stages
+  cone(K, -62, 0.1, -52, 9, 'edge');
+  [[-50, 9.2, 27.6, 18], [-44, 10, 27.2, 22], [-38, 10.8, 26.6, 26]].forEach(([x, rh, rt, n], i) => {
+    stage(K, x, rh, rt, n, lp + i * 0.13, 4.2, 'edge', 0.3);
+    if (i < 2) stage(K, x + 3, rh + 0.4, rt - 0.4, 18, 0.05, 1.4, 'lo', -0.12);       // stator vanes between
+  });
+  anchor(K, 'fan', -44, 0, EZ + 27.2);
+  // high-pressure compressor: 9 stages narrowing toward the combustor
+  for (let i = 0; i < 9; i++) {
+    const x = -31 + i * 3.1, k = i / 8;
+    stage(K, x, 10.2 + k * 1.6, 17.6 - k * 4.4, 32 + i * 2, hp + i * 0.09, 1.8, 'mid', 0.16);
+  }
+  anchor(K, 'hpc', -18, 0, EZ + 16);
+  // combustor: an annular liner with a ring of fuel nozzles
+  cone(K, -3, 16.2, 10, 16.6, 'edge', 10); cone(K, -3, 10.8, 10, 10.6, 'mid', 8);
+  for (let i = 0; i < 18; i++) { const a = 2 * Math.PI * i / 18, c = [-2.5, 13.5 * Math.cos(a), EZ + 13.5 * Math.sin(a)]; line3(K, [c, [c[0] + 2.4, c[1], c[2]]], 'hi'); }
+  anchor(K, 'comb', 3, 0, EZ + 16.4);
+  // turbines: 1 high-pressure stage, 2 low-pressure stages
+  stage(K, 13, 11, 16.8, 44, hp, 2.4, 'hi', 0.3);
+  anchor(K, 'hpt', 13, 0, EZ + 16.8);
+  stage(K, 18.5, 11, 17.8, 48, lp, 2.6, 'edge', 0.32);
+  stage(K, 23.5, 11, 18.8, 52, lp + 0.07, 2.8, 'edge', 0.32);
+  anchor(K, 'lpt', 21, 0, EZ + 18.6);
+  // shafts: the low-pressure shaft runs through the middle of the high-pressure one
+  cone(K, -52, 2.4, 27, 2.4, 'mid', 4); cone(K, -31, 5.2, 13, 5.2, 'mid', 4);
+  // exhaust: tail cone and the nozzle lip
+  cone(K, 27, 9.5, 50, 1.5, 'edge', 8);
+  line3(K, ring(64, 19.5, 0, 2 * Math.PI, 60), 'hi');
+  anchor(K, 'noz', 60, 0, EZ + 20);
+  // accessory gearbox under the casing, with its drive shaft up to the core
+  hexa(K, box(-34, -8, -7, 7, EZ - 35, EZ - 29.5), 'edge', 'mid');
+  line3(K, [[-24, 0, EZ - 29.5], [-24, 0, EZ - 10.5]], 'mid');
+  anchor(K, 'agb', -16, 0, EZ - 35);
+}
+
+// ---------- the cockpit: two seats side by side, the pilot on the left and the mission commander on the right ----------
+// x across (pilot at -15), y forward, z up from the floor. Drawn far to near so nearer solids hide what they cross.
+const CS = 1.65, CZ0 = -14;
+const cw = (p) => [p[0] * CS, (p[1] - 4) * CS, p[2] * CS + CZ0];
+const cl = (K, pts, tone, closed = false, opt) => line3(K, pts.map(cw), tone, closed, opt);
+const ch = (K, v, sil, crease, opt) => hexa(K, v.map(cw), sil, crease, opt);
+const ca = (K, id, p) => { const q = cw(p); anchor(K, id, ...q); };
+// a point on the instrument panel: s across, t from its bottom edge (y 22, z 13) to its top (y 26, z 27)
+const PNL = (x, t) => [x, 22 + 4 * t, 13 + 14 * t];
+function display(K, x0, x1, t0, t1, kind) {
+  const q = (x, t) => PNL(x, t);
+  cl(K, [q(x0, t0), q(x1, t0), q(x1, t1), q(x0, t1)], 'mid', true);
+  const i = 0.7, it = 0.06;
+  const scr = [q(x0 + i, t0 + it), q(x1 - i, t0 + it), q(x1 - i, t1 - it), q(x0 + i, t1 - it)].map((p) => P3(K, cw(p)));
+  K.add(scr, [{ pts: scr, closed: true }], 'mid', { fillTone: 'ink' });
+  for (let k = 1; k <= 4; k++) { const t = t0 + (t1 - t0) * k / 5; cl(K, [q(x0 + 0.1, t), q(x0 + 0.45, t)], 'lo'); cl(K, [q(x1 - 0.45, t), q(x1 - 0.1, t)], 'lo'); }
+  const cx = (x0 + x1) / 2, ct = (t0 + t1) / 2, w = (x1 - x0) / 2 - 1.4, hgt = (t1 - t0) / 2 - 0.1;
+  if (kind === 'vsd') {                                            // vertical situation: horizon and pitch ladder
+    cl(K, [q(cx - w, ct - 0.02), q(cx + w, ct + 0.02)], 'edge');
+    for (const d of [-0.16, 0.16]) cl(K, [q(cx - w * 0.4, ct + d), q(cx + w * 0.4, ct + d)], 'mid~');
+    cl(K, [q(cx - 0.8, ct), q(cx, ct - 0.05), q(cx + 0.8, ct)], 'hi');
+  } else if (kind === 'map') {                                     // a route over a moving map
+    cl(K, [q(cx - w, ct - hgt * 0.6), q(cx - w * 0.2, ct + hgt * 0.1), q(cx + w * 0.3, ct - hgt * 0.2), q(cx + w, ct + hgt * 0.7)], 'edge');
+    for (const [a, b] of [[-0.3, -0.25], [0.3, 0.1]]) cl(K, [q(cx + w * a - 0.5, ct + b), q(cx + w * a + 0.5, ct + b)], 'mid');
+  } else {                                                         // a page of system bars
+    for (let k = 0; k < 4; k++) { const x = cx - w + k * (2 * w / 3.2), hh = [0.6, 0.35, 0.8, 0.5][k]; cl(K, [q(x, ct - hgt * 0.7), q(x, ct - hgt * 0.7 + 2 * hgt * 0.7 * hh)], 'edge'); }
+  }
+}
+function seat(K, xs) {
+  ch(K, box(xs - 4.5, xs + 4.5, -4, 4, 0, 7.5), 'mid', 'lo');                       // the seat's base on its rails
+  ch(K, box(xs - 7, xs + 7, -6, 6, 7.5, 11), 'edge', 'mid');                         // pan
+  ch(K, [[xs - 7, -9, 11], [xs + 7, -9, 11], [xs + 7, -5.5, 11], [xs - 7, -5.5, 11],   // back, leaning
+         [xs - 6.5, -12.5, 33], [xs + 6.5, -12.5, 33], [xs + 6.5, -9.5, 33], [xs - 6.5, -9.5, 33]], 'edge', 'mid');
+  ch(K, box(xs - 4.2, xs + 4.2, -13.2, -9.2, 33, 39.5), 'edge', 'mid');             // headrest, with the canopy breakers
+  cl(K, [[xs - 2, -9.4, 39.5], [xs, -9.4, 41], [xs + 2, -9.4, 39.5]], 'mid');
+  for (const sd of [-1, 1]) cl(K, [[xs + sd * 7.4, 1, 11], [xs + sd * 7.4, 3, 14], [xs + sd * 7.4, 5.5, 14], [xs + sd * 7.4, 6, 11]], 'hi');   // ejection handles
+  // the stick between the knees, and the rudder pedals ahead of it
+  cl(K, [[xs, 12, 1], [xs, 12.6, 13]], 'edge');
+  cl(K, Array.from({ length: 17 }, (_, k) => { const a = 2 * Math.PI * k / 16; return [xs + 2.2 * Math.cos(a), 12 + 2.2 * Math.sin(a), 1]; }), 'mid');
+  ch(K, [[xs - 1, 11.8, 13], [xs + 1, 11.8, 13], [xs + 1, 13.6, 13], [xs - 1, 13.6, 13], [xs - 1.1, 12.3, 18], [xs + 1.1, 12.3, 18], [xs + 1.1, 14.4, 18], [xs - 1.1, 14.4, 18]], 'hi', 'mid');
+  for (const sd of [-1, 1]) {
+    const px = xs + sd * 4;
+    ch(K, [[px - 1.8, 24, 2], [px + 1.8, 24, 2], [px + 1.8, 24.8, 2], [px - 1.8, 24.8, 2], [px - 1.8, 26, 8], [px + 1.8, 26, 8], [px + 1.8, 26.8, 8], [px - 1.8, 26.8, 8]], 'edge', 'mid');
+    cl(K, [[px, 25, 5], [px, 30, 5]], 'lo');
+  }
+}
+function cockpitScene(K) {
+  K.layer('wing');
+  K.add(null, [{ pts: [[-36, -18], [36, -18], [36, 34], [-36, 34]].map(([x, y]) => K.P(...R(x * CS, (y - 4) * CS, -ZL))), closed: true }], 'lo', { dash: true });
+  K.layer('ridge');
+  const parts = [];
+  const add = (u, v, fn) => parts.push({ d: depth(u * CS, (v - 4) * CS), fn });
+  // floor, back bulkhead and roof frame
+  add(0, -60, () => {
+    cl(K, [[-34, -16, 0], [34, -16, 0], [34, 30, 0], [-34, 30, 0]], 'lo', true);
+    cl(K, [[-34, -16, 0], [-34, -16, 40], [34, -16, 40], [34, -16, 0]], 'lo~', false, { dash: true });
+    for (const x of [-34, -12, 12, 34]) cl(K, [[x, -16, 40], [x * 0.92, 6, 44], [x * 0.85, 26, 41]], 'lo');
+    for (const xs of [-15, 15]) cl(K, [[xs - 8, -12, 42.2], [xs + 8, -12, 42.2], [xs + 8, 4, 44], [xs - 8, 4, 44]], 'mid', true, { dash: true });   // ejection hatches
+  });
+  // windows: two windshields ahead and two side windows, each with a thick frame
+  add(0, 80, () => {
+    const win = (pts) => { cl(K, pts, 'edge', true); const c = pts.reduce((a, p) => a.map((v, i) => v + p[i] / pts.length), [0, 0, 0]); cl(K, pts.map((p) => p.map((v, i) => c[i] + (v - c[i]) * 0.86)), 'mid', true); };
+    for (const sd of [-1, 1]) {
+      win([[sd * 2, 30, 29], [sd * 26, 30, 29], [sd * 22, 25, 41], [sd * 3, 25, 41]]);
+      win([[sd * 28, 28, 29.5], [sd * 33.5, 14, 30], [sd * 32.5, 12, 39], [sd * 25, 24.5, 40]]);
+    }
+    cl(K, [[-34, 30, 28.5], [34, 30, 28.5]], 'mid');
+  });
+  // instrument panel, glare shield, and the displays: two each for pilot and commander, two shared in the middle
+  add(0, 60, () => {
+    ch(K, [[-34, 21, 12.5], [34, 21, 12.5], [34, 22, 12.5], [-34, 22, 12.5], [-34, 25, 27], [34, 25, 27], [34, 26, 27], [-34, 26, 27]], 'edge', 'lo');
+    ch(K, box(-35, 35, 24, 31, 27, 28.6), 'edge', 'mid');
+    display(K, -26, -16.5, 0.2, 0.85, 'vsd'); display(K, -15.5, -6, 0.2, 0.85, 'map');
+    display(K, 6, 15.5, 0.2, 0.85, 'map'); display(K, 16.5, 26, 0.2, 0.85, 'vsd');
+    display(K, -4.6, 4.6, 0.52, 0.92, 'sys'); display(K, -4.6, 4.6, 0.08, 0.47, 'sys');
+    ca(K, 'mfd', [-11, 25, 26.5]);
+  });
+  // the centre console with the four throttles, one per engine
+  add(0, 8, () => {
+    ch(K, [[-5, -4, 0], [5, -4, 0], [5, 20, 0], [-5, 20, 0], [-5, -4, 12], [5, -4, 12], [5, 20, 15], [-5, 20, 15]], 'edge', 'mid');
+    for (let i = 0; i < 4; i++) {
+      const x = -3 + i * 2, y = 6, z = 12 + 0.125 * (y + 4);
+      cl(K, [[x, y, z], [x, y + 2.2, z + 5]], 'edge');
+      ch(K, box(x - 0.7, x + 0.7, y + 1.6, y + 3.2, z + 4.6, z + 6.2), 'hi', 'mid');
+    }
+    for (let k = 0; k < 3; k++) cl(K, [[-3.6, 11 + k * 2.6, 12.9 + 0.125 * (11 + k * 2.6) + 0.4], [3.6, 11 + k * 2.6, 12.9 + 0.125 * (11 + k * 2.6) + 0.4]], 'lo');
+    ca(K, 'thr', [0, 8, 19]);
+  });
+  for (const xs of [-15, 15]) add(xs, -2, () => seat(K, xs));
+  parts.sort((a, b) => a.d - b.d).forEach((p) => p.fn());
+  ca(K, 'pilot', [-15, -11, 39.5]); ca(K, 'mc', [15, -11, 39.5]);
+  ca(K, 'stick', [-15, 13, 18]); ca(K, 'pedal', [15 + 4, 26, 8]);
+  ca(K, 'win', [-14, 27.5, 35]); ca(K, 'hatch', [15, -4, 43]);
+}
+
+const FIG_A = {
+  id: 'b2-flying-wing', ASSEMBLY, stack: { travel: 26, stagger: 170 },
+  center: [0, 0, ZL + 14], release: 1300, liveAt: 2900, grid: true,
+  fit: { width: 0.84, height: 0.84, points: () => {
+    const out = [];
+    for (let k = 0; k < 24; k++) { const a = 2 * Math.PI * k / 24, x = 90 * Math.cos(a), y = 90 * Math.sin(a); out.push([x, y, 0], [x, y, ZL + 50]); }
+    return out;
+  } },
+  onState(v) { host = { ...host, ...v }; },
+  model(K, st) {
+    yaw = st.yaw; ANCH = {}; setRef(K);
+    const zt = st.zoom || 0; ZM = 1 + 0.85 * zt; ZK = zt;
+    if (zt) { const fu = 90, fv = -31, c = Math.cos(yaw), sn = Math.sin(yaw); ZF = [fu * c - fv * sn, fu * sn + fv * c, ZL + T]; }
+    FOCUS = null; OFF = [0, 0, 0];
+    TILT = 0;
+    if (st.scene === 'wing') { ZM = 0.8; ZK = 0; ZF = [0, 0, ZL + 14]; TILT = st.tilt || 0; wingScene(K, st); }
+    else if (st.scene === 'engine') { TILT = st.tilt || 0; engineScene(K, st); }
+    else if (st.scene === 'cockpit') { TILT = st.tilt || 0; cockpitScene(K, st); }
+    else b2Scene(K, st);
+    ZM = 1; ZK = 0; TILT = 0; postAnchors(K);
+  },
+};
+function b2Scene(K, st) {
+  {
+    FOCUS = st.focus; const E = st.explode;
+    const lift = (name) => [0, 0, LIFT[name] * E];
+
+    PART = 'wing'; OFF = [0, 0, 0];
+    K.layer('wing');
+    K.add(null, [{ pts: PLAN.map(([u, v]) => K.P(...R(u, v, -ZL))), closed: true }], 'lo', { dash: true });
+    const bot = loop(K, WING, 0), top = loop(K, WING, T);
+    K.add(bot, [{ pts: bot, closed: true }], tn('mid~'));
+    K.add(top, [{ pts: top, closed: true }], tn('edge'));
+    const ln = (pts, tone = 'lo') => K.add(null, [{ pts: loop(K, pts, T) }], tn(tone));
+    for (const s of [1, -1]) {
+      const m = (p) => [s * p[0], p[1]];
+      ln([[0, 33.5], [86, -22.3]].map(m));
+      for (const [a, b] of [[[61.25, -18.1], [27.5, -40]], [[27.5, -40], [13.75, -31.07]]]) {
+        const d = [b[0] - a[0], b[1] - a[1]], L = Math.hypot(...d), n = [-d[1] / L * 5.5, d[0] / L * 5.5];
+        const nn = n[1] > 0 ? n : [-n[0], -n[1]];
+        const a2 = [a[0] + nn[0], a[1] + nn[1]], b2 = [b[0] + nn[0], b[1] + nn[1]];
+        ln([a2, b2].map(m));
+        if (L > 20) ln([lerp2(a, b, 0.5), lerp2(a2, b2, 0.5)].map(m));
+      }
+      ln([[61.25, -18.1], [61.25, -12.6]].map(m));
+      ln([[52, 6.2], [61.25, -12.6]].map(m));
+      ln([[16.2, -14], [18.6, -32.2]].map(m));
+      ln([[23.8, -14], [22.6, -34.8]].map(m));
+    }
+    // dashed guides from the wing up to each lifted part
+    if (E > 0.01) {
+      const guide = (u, v, z1) => K.add(null, [{ pts: [Pp(K, u, v, T), Pp(K, u, v, z1)] }], 'lo', { dash: true });
+      guide(0, 37, T + LIFT.centre * E); guide(0, -35, T + LIFT.centre * E);
+      for (const s of [1, -1]) { guide(s * 20, 14, 6.6 + LIFT.engines * E); guide(s * 20, -13, 6.6 + LIFT.engines * E); }
+      guide(0, 36, 4.6 + LIFT.ridge * E);
+    }
+
+    const parts = [];
+    const add = (name, lvl, d, fn) => parts.push({ key: d + lvl * E * 4000, draw: () => { PART = name; OFF = lift(name); fn(); } });
+    add('centre', 1, depth(0, 0) - 30, () => { K.layer('centre'); frustum(K, CENTRE_B, T, CENTRE_T, 4.6); });
+    for (const s of [1, -1]) {
+      const u = 20 * s;
+      add('engines', 2, depth(u, 0), () => {
+        K.layer('engines');
+        frustum(K, pod(u, 0, 6.4, 17, 15), T, pod(u, 1, 4.2, 13, 12), 6.6);
+        const ink = (pts, z) => { const p = loop(K, pts, z); K.add(p, [{ pts: p, closed: true }], tn('mid'), { fillTone: 'ink' }); };
+        ink([[u - 3.4, 11.5], [u - 1.7, 13.4], [u, 11.8], [u + 1.7, 13.4], [u + 3.4, 11.5], [u + 3.0, 8.6], [u - 3.0, 8.6]], 6.6);
+        K.add(null, [{ pts: loop(K, [[u - 3.6, 7.2], [u + 3.6, 7.2]], 6.6) }], tn('lo'));
+        ink([[u - 3.2, -9.5], [u + 3.2, -9.5], [u + 2.6, -11.6], [u - 2.6, -11.6]], 6.6);
+      });
+    }
+    add('ridge', 3, depth(0, 10), () => {
+      K.layer('ridge'); frustum(K, RIDGE_B, 4.6, RIDGE_T, 7.8);
+      K.layer('glass');
+      const b0 = [0, 37.5, 4.6], t0 = [0, 31, 7.8];
+      for (const s of [1, -1]) {
+        const b1 = [s * 8.5, 25, 4.6], t1 = [s * 4.8, 23, 7.8];
+        for (const [s0, s1] of [[0.12, 0.46], [0.54, 0.88]]) {
+          const q = [[s0, 0.32], [s1, 0.32], [s1, 0.86], [s0, 0.86]].map(([e, h]) => lerp3(lerp3(b0, b1, e), lerp3(t0, t1, e), h));
+          const p = q.map(([x, y, z]) => Pp(K, x, y, z));
+          K.add(p, [{ pts: p, closed: true }], tn('mid'), { fillTone: 'ink' });
+        }
+      }
+      K.add(null, [{ pts: [Pp(K, 0, 36, 5.2), Pp(K, 0, 31.6, 7.6)] }], tn('lo'));
+    });
+    for (const [key, s] of [['R', 1], ['L', -1]]) {
+      add('flaps', 0.5, depth(s * 90, -32), () => {
+        OFF = [s * 10 * E, -4 * E, LIFT.flaps * E];
+        K.layer('flaps');
+        const th = MAXF * st[key];
+        flapHalf(K, s, -th, -TH, 0, 'hi', 'mid');
+        flapHalf(K, s, th, 0, TH, 'hi', 'mid');
+        const box = [];
+        for (const [u, v] of [[74, -47], [104, -47], [104, -18], [74, -18]]) for (const z of [-10, 14]) box.push(Pp(K, s * u, v, z));
+        K.hit('flap' + key, hull(box));
+      });
+    }
+    parts.sort((a, b) => a.key - b.key).forEach((p) => p.draw());
+    OFF = [0, 0, 0]; PART = 'wing';
+    anchor(K, 'tipR', 90, -33, T); anchor(K, 'eng', 20, 12, 6.6 + LIFT.engines * E); anchor(K, 'ridge', 0, 30, 7.8 + LIFT.ridge * E);
+  }
+}
+const FIG = {
+  state(K) {
+    flap.R = flap.R || K.spring(0); flap.L = flap.L || K.spring(0);
+    const dt = K.dt || 0;
+    if (K.live) {
+      for (const k of ['R', 'L']) { if (K.t - openAt[k] > HOLD && flap[k].t === 1) flap[k].t = 0; K.step(flap[k], dt); }
+      const want = host.on ? 0 : K.hover ? 0.12 : 1;
+      speed += (want - speed) * Math.min(1, dt * 3);
+    }
+    if (!K.REDUCED) spin += SPIN * speed * dt * (K.live ? 1 : 0.6);
+    if (host.scene === 'engine' && !K.REDUCED) rot = (rot + dt * 0.9) % (2 * Math.PI);
+    const pull = Math.max(flap.R.x, host.open) - flap.L.x;
+    turn += (-MAXY * pull - turn) * Math.min(1, dt * 2.5);
+    const intro = K.live ? 0 : K.REDUCED ? 0 : K.springAt(0.4, 0, K.ht - 1300);
+    const r3 = (x) => Math.round(x * 1000) / 1000;
+    return {
+      yaw: r3(-0.5 + (host.scene && host.scene !== 'b2' ? 0 : spin) + turn + (host.yaw || 0)),
+      R: r3(Math.max(K.live ? flap.R.x : intro, host.open || 0)),
+      L: r3(K.live ? flap.L.x : intro),
+      explode: r3(host.explode || 0), focus: host.focus || null,
+      scene: host.scene || 'b2', zoom: r3(host.zoom || 0), edges: r3(host.edges || 0),
+      rot: host.scene === 'engine' ? r3(rot) : 0, tilt: r3(host.tilt || 0),
+    };
+  },
+  onReplay() { for (const k of ['R', 'L']) { if (flap[k]) flap[k].x = flap[k].t = flap[k].v = 0; openAt[k] = -Infinity; } turn = 0; },
+  HERO: {
+    action: 'turn', label: 'split a wingtip flap', opened: (st) => st.R > 0.9 || st.L > 0.9,
+    onHover(id) { const k = id === 'flapL' ? 'L' : 'R'; if (flap[k] && flap[k].t !== 1) flap[k].t = 0.25; },
+    onLeave() { for (const k of ['R', 'L']) if (flap[k] && flap[k].t !== 1) flap[k].t = 0; },
+    onClick(id, p, K) {
+      const k = id === 'flapL' ? 'L' : 'R', o = k === 'R' ? 'L' : 'R';
+      flap[k].t = 1; openAt[k] = K.t; if (flap[o].t !== 1) flap[o].t = 0;
+    },
+  },
+};
+createFigure({ ...FIG_A, ...FIG });
+</script>
+</body>
+</html>
